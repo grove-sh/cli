@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -121,12 +122,12 @@ func scaffold(root, project string) (string, []string) {
 	notes = append(notes, "the name "+project+", from this directory")
 
 	apps, unsure := findApps(root)
-	stack, stackDir := findSupabase(root)
+	stack, stackConfig := findSupabase(root)
 	var services []supabaseService
 	var demoted []string
 	var flags supabaseFlags
 	if stack {
-		flags = readSupabaseFlags(filepath.Join(root, stackDir, "config.toml"))
+		flags = readSupabaseFlags(filepath.Join(root, stackConfig))
 		services, demoted = supabaseServices(flags)
 	}
 	routed := func(name string) bool {
@@ -201,7 +202,7 @@ func scaffold(root, project string) (string, []string) {
 				fmt.Fprintf(&b, "%s = %q\n", name, "{"+service.name+".port}")
 			}
 		}
-		notes = append(notes, "a supabase stack in "+stackDir+", whose ports grove will allocate")
+		notes = append(notes, "a supabase stack in "+filepath.Dir(stackConfig)+", whose ports grove will allocate")
 		if len(demoted) > 0 {
 			notes = append(notes, "no hostname for "+strings.Join(demoted, ", ")+", which the stack has turned off")
 		}
@@ -362,7 +363,12 @@ func hasDevScript(dir string) bool {
 	return ok && parsed.Scripts["dev"] != ""
 }
 
-func findSupabase(root string) (found bool, dir string) {
+// In the order the supabase CLI prefers them: it ignores config.toml beside
+// either JSON file. It refuses both JSON files at once, so that order is ours,
+// and config.jsonc goes first as the one "supabase init" writes.
+var supabaseConfigs = []string{"config.jsonc", "config.json", "config.toml"}
+
+func findSupabase(root string) (found bool, path string) {
 	candidates := []string{"."}
 	for _, parent := range []string{"apps", "packages"} {
 		entries, err := os.ReadDir(filepath.Join(root, parent))
@@ -377,8 +383,11 @@ func findSupabase(root string) (found bool, dir string) {
 	}
 
 	for _, candidate := range candidates {
-		if _, err := os.Stat(filepath.Join(root, candidate, "supabase", "config.toml")); err == nil {
-			return true, filepath.Join(candidate, "supabase")
+		for _, name := range supabaseConfigs {
+			path := filepath.Join(candidate, "supabase", name)
+			if _, err := os.Stat(filepath.Join(root, path)); err == nil {
+				return true, path
+			}
 		}
 	}
 	return false, ""
@@ -435,9 +444,19 @@ func readSupabaseFlags(path string) supabaseFlags {
 		Studio   struct{ Enabled *bool } `toml:"studio"`
 		Inbucket struct{ Enabled *bool } `toml:"inbucket"`
 		// The section was renamed along with the port key at CLI 2.108.
-		LocalSMTP struct{ Enabled *bool } `toml:"local_smtp"`
+		LocalSMTP struct{ Enabled *bool } `toml:"local_smtp" json:"local_smtp"`
 	}
-	if _, err := toml.DecodeFile(path, &raw); err != nil {
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return supabaseFlags{}
+	}
+	if filepath.Ext(path) == ".toml" {
+		err = toml.Unmarshal(body, &raw)
+	} else {
+		// The supabase CLI allows comments and trailing commas under either name.
+		err = json.Unmarshal(plainJSON(body), &raw)
+	}
+	if err != nil {
 		return supabaseFlags{}
 	}
 
@@ -452,6 +471,54 @@ func readSupabaseFlags(path string) supabaseFlags {
 	disabled("mail", raw.Inbucket.Enabled)
 	disabled("mail", raw.LocalSMTP.Enabled)
 	return flags
+}
+
+// plainJSON blanks out the comments and trailing commas encoding/json rejects.
+func plainJSON(src []byte) []byte {
+	out := bytes.Clone(src)
+	blank := func(from, to int) {
+		for i := from; i < to; i++ {
+			out[i] = ' '
+		}
+	}
+
+	// The last comma with nothing but space and comments after it so far.
+	comma := -1
+	for i := 0; i < len(src); i++ {
+		switch c := src[i]; {
+		case c == '"':
+			comma = -1
+			for i++; i < len(src) && src[i] != '"'; i++ {
+				if src[i] == '\\' {
+					i++
+				}
+			}
+		case bytes.HasPrefix(src[i:], []byte("//")):
+			end := len(src)
+			if n := bytes.IndexAny(src[i:], "\r\n"); n >= 0 {
+				end = i + n
+			}
+			blank(i, end)
+			i = end - 1
+		case bytes.HasPrefix(src[i:], []byte("/*")):
+			end := len(src)
+			if n := bytes.Index(src[i+2:], []byte("*/")); n >= 0 {
+				end = i + 2 + n + 2
+			}
+			blank(i, end)
+			i = end - 1
+		case c == ',':
+			comma = i
+		case c == '}' || c == ']':
+			if comma >= 0 {
+				out[comma] = ' '
+			}
+			comma = -1
+		case c != ' ' && c != '\t' && c != '\r' && c != '\n':
+			comma = -1
+		}
+	}
+	return out
 }
 
 func supabaseEntries(services []supabaseService) string {
