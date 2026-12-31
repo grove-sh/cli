@@ -1,8 +1,10 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -196,6 +198,124 @@ func TestInitGivesNoHostnameToADisabledService(t *testing.T) {
 	// This one the config says nothing about, so it keeps its hostname.
 	if _, ok := cfg.Routes["studio"]; !ok {
 		t.Error("studio lost its hostname, though nothing turned it off")
+	}
+}
+
+// disabledJSONStack is disabledStack as "supabase init" lays it out since 3.4.
+// The URLs sit ahead of the flags, so taking one for a comment loses them.
+const disabledJSONStack = `{
+  // https://supabase.com/docs/guides/local-development/cli/config
+  "$schema": "https://supabase.com/schemas/config/v1.json",
+  "project_id": "whatever",
+  "studio": { "enabled": true, "api_url": "http://127.0.0.1", },
+  /* "api": { "enabled": true }, */
+  "api": {
+    "enabled": false, // kong publishes its port anyway
+  },
+  "local_smtp": {
+    "enabled": false,
+  },
+  "db": { "seed": { "sql_paths": ["./seeds/*.sql",], }, },
+}
+`
+
+func TestInitReadsAStackFromEitherJSONName(t *testing.T) {
+	for _, name := range []string{"config.json", "config.jsonc"} {
+		t.Run(name, func(t *testing.T) {
+			repo := tempRepo(t, "app1")
+			os.Remove(filepath.Join(repo, config.FileName))
+			writeStackFile(t, filepath.Join(repo, "packages", "db", "supabase"), name, disabledJSONStack)
+			t.Chdir(repo)
+
+			_, stdout, _ := exercise(t, "init")
+
+			if want := "a supabase stack in " + filepath.Join("packages", "db", "supabase") + ","; !strings.Contains(stdout, want) {
+				t.Errorf("output does not say %q:\n%s", want, stdout)
+			}
+			cfg, err := config.Load(repo)
+			if err != nil {
+				t.Fatalf("what init wrote does not load: %v\n%s", err, generated(t, repo))
+			}
+			for _, service := range []string{"api", "mail"} {
+				if cfg.Routes[service] != nil || cfg.Ports[service] == nil {
+					t.Errorf("%q is not a bare port, though the stack has it turned off", service)
+				}
+			}
+			if cfg.Routes["studio"] == nil {
+				t.Error("studio lost its hostname, though the stack has it on")
+			}
+		})
+	}
+}
+
+// Each file turns off a different service, so what was demoted names the file
+// that was read.
+func TestInitPrefersTheStackFileSupabaseReads(t *testing.T) {
+	const apiOff, studioOff = `{"api": {"enabled": false}}`, `{"studio": {"enabled": false}}`
+	for _, test := range []struct {
+		name  string
+		files map[string]string
+	}{
+		{"json over toml", map[string]string{"config.json": apiOff, "config.toml": "[studio]\nenabled = false\n"}},
+		{"jsonc over toml", map[string]string{"config.jsonc": apiOff, "config.toml": "[studio]\nenabled = false\n"}},
+		{"jsonc over json", map[string]string{"config.jsonc": apiOff, "config.json": studioOff}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			repo := tempRepo(t, "app1")
+			os.Remove(filepath.Join(repo, config.FileName))
+			for name, body := range test.files {
+				writeStackFile(t, filepath.Join(repo, "supabase"), name, body)
+			}
+			t.Chdir(repo)
+
+			exercise(t, "init")
+
+			cfg, err := config.Load(repo)
+			if err != nil {
+				t.Fatalf("what init wrote does not load: %v\n%s", err, generated(t, repo))
+			}
+			if cfg.Ports["api"] == nil {
+				t.Error("api kept its hostname, so the preferred file was not read")
+			}
+			if cfg.Routes["studio"] == nil {
+				t.Error("studio lost its hostname to the file supabase ignores")
+			}
+		})
+	}
+}
+
+func TestPlainJSON(t *testing.T) {
+	for _, test := range []struct{ name, in, want string }{
+		{"line comment", "[1, // one\n2]", `[1,2]`},
+		{"line comment at the end of the file", "[1] // one", `[1]`},
+		{"line comment ended by a bare carriage return", "[1, // one\r2]", `[1,2]`},
+		{"block comment", "[1, /* one\n */ 2]", `[1,2]`},
+		{"block comment that opens like it closes", "[1, /*/ one */ 2]", `[1,2]`},
+		{"trailing commas", `{"a": [1, 2,], }`, `{"a":[1,2]}`},
+		{"trailing comma behind comments", "[1, // one\n /* two */ ]", `[1]`},
+		{"comma behind a comment", "[1 /* one */, 2]", `[1,2]`},
+		{"comment markers in strings", `["http://a", "/* b */"]`, `["http://a","/* b */"]`},
+		{"trailing comma in a string", `["a,]", ",}"]`, `["a,]",",}"]`},
+		{"escaped quotes", `["\"// a", "\\", 1,]`, `["\"// a","\\",1]`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var got, want any
+			if err := json.Unmarshal(plainJSON([]byte(test.in)), &got); err != nil {
+				t.Fatalf("%s does not decode: %v", test.in, err)
+			}
+			if err := json.Unmarshal([]byte(test.want), &want); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("%s decoded to %v, want %v", test.in, got, want)
+			}
+		})
+	}
+
+	for _, broken := range []string{`[1 2]`, `["a`, `["a\`, `[1 /* one`, `[1] /`} {
+		if err := json.Unmarshal(plainJSON([]byte(broken)), new(any)); err == nil {
+			t.Errorf("%s decoded, though it is not JSON", broken)
+		}
 	}
 }
 
@@ -470,10 +590,15 @@ public = false
 
 func writeStack(t *testing.T, dir, body string) {
 	t.Helper()
+	writeStackFile(t, dir, "config.toml", body)
+}
+
+func writeStackFile(t *testing.T, dir, name, body string) {
+	t.Helper()
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(body), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
 }
