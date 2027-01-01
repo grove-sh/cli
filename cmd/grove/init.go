@@ -439,12 +439,19 @@ type supabaseFlags struct {
 
 // Only an explicit false turns a service off, so an unreadable config changes nothing.
 func readSupabaseFlags(path string) supabaseFlags {
+	// Untyped because supabase also takes "env(NAME)" here, and a string that
+	// failed to decode would lose every other flag with it.
+	type section struct{ Enabled any }
 	var raw struct {
-		API      struct{ Enabled *bool } `toml:"api"`
-		Studio   struct{ Enabled *bool } `toml:"studio"`
-		Inbucket struct{ Enabled *bool } `toml:"inbucket"`
+		API         section `toml:"api"`
+		Auth        section `toml:"auth"`
+		Storage     section `toml:"storage"`
+		Realtime    section `toml:"realtime"`
+		EdgeRuntime section `toml:"edge_runtime" json:"edge_runtime"`
+		Studio      section `toml:"studio"`
+		Inbucket    section `toml:"inbucket"`
 		// The section was renamed along with the port key at CLI 2.108.
-		LocalSMTP struct{ Enabled *bool } `toml:"local_smtp" json:"local_smtp"`
+		LocalSMTP section `toml:"local_smtp" json:"local_smtp"`
 	}
 	body, err := os.ReadFile(path)
 	if err != nil {
@@ -460,16 +467,15 @@ func readSupabaseFlags(path string) supabaseFlags {
 		return supabaseFlags{}
 	}
 
-	flags := supabaseFlags{off: map[string]bool{}}
-	disabled := func(name string, flag *bool) {
-		if flag != nil && !*flag {
-			flags.off[name] = true
-		}
-	}
-	disabled("api", raw.API.Enabled)
-	disabled("studio", raw.Studio.Enabled)
-	disabled("mail", raw.Inbucket.Enabled)
-	disabled("mail", raw.LocalSMTP.Enabled)
+	off := func(s section) bool { return s.Enabled == false }
+	flags := supabaseFlags{off: map[string]bool{
+		// [api] is only the data API. Kong serves the rest of these on the same
+		// port, so its hostname is wanted until all of them are off.
+		"api": off(raw.API) && off(raw.Auth) && off(raw.Storage) &&
+			off(raw.Realtime) && off(raw.EdgeRuntime),
+		"studio": off(raw.Studio),
+		"mail":   off(raw.Inbucket) || off(raw.LocalSMTP),
+	}}
 	return flags
 }
 

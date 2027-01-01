@@ -212,6 +212,10 @@ const disabledJSONStack = `{
   "api": {
     "enabled": false, // kong publishes its port anyway
   },
+  "auth": { "enabled": false },
+  "storage": { "enabled": false },
+  "realtime": { "enabled": false },
+  "edge_runtime": { "enabled": false },
   "local_smtp": {
     "enabled": false,
   },
@@ -251,14 +255,14 @@ func TestInitReadsAStackFromEitherJSONName(t *testing.T) {
 // Each file turns off a different service, so what was demoted names the file
 // that was read.
 func TestInitPrefersTheStackFileSupabaseReads(t *testing.T) {
-	const apiOff, studioOff = `{"api": {"enabled": false}}`, `{"studio": {"enabled": false}}`
+	const mailOff, studioOff = `{"local_smtp": {"enabled": false}}`, `{"studio": {"enabled": false}}`
 	for _, test := range []struct {
 		name  string
 		files map[string]string
 	}{
-		{"json over toml", map[string]string{"config.json": apiOff, "config.toml": "[studio]\nenabled = false\n"}},
-		{"jsonc over toml", map[string]string{"config.jsonc": apiOff, "config.toml": "[studio]\nenabled = false\n"}},
-		{"jsonc over json", map[string]string{"config.jsonc": apiOff, "config.json": studioOff}},
+		{"json over toml", map[string]string{"config.json": mailOff, "config.toml": "[studio]\nenabled = false\n"}},
+		{"jsonc over toml", map[string]string{"config.jsonc": mailOff, "config.toml": "[studio]\nenabled = false\n"}},
+		{"jsonc over json", map[string]string{"config.jsonc": mailOff, "config.json": studioOff}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			repo := tempRepo(t, "app1")
@@ -274,13 +278,66 @@ func TestInitPrefersTheStackFileSupabaseReads(t *testing.T) {
 			if err != nil {
 				t.Fatalf("what init wrote does not load: %v\n%s", err, generated(t, repo))
 			}
-			if cfg.Ports["api"] == nil {
-				t.Error("api kept its hostname, so the preferred file was not read")
+			if cfg.Ports["mail"] == nil {
+				t.Error("mail kept its hostname, so the preferred file was not read")
 			}
 			if cfg.Routes["studio"] == nil {
 				t.Error("studio lost its hostname to the file supabase ignores")
 			}
 		})
+	}
+}
+
+// "[api] enabled = false" turns off the data API alone, and an app signing in
+// or uploading still needs the hostname the rest is served on.
+func TestInitKeepsTheAPIHostnameWhileAnythingIsServedOnIt(t *testing.T) {
+	behind := []string{"api", "auth", "storage", "realtime", "edge_runtime"}
+	for _, file := range []string{"config.toml", "config.jsonc"} {
+		for _, on := range behind {
+			// Unset is on, which is supabase's default for all of these.
+			for _, enabled := range []string{"true", `"env(ENABLED)"`, ""} {
+				t.Run(file+" "+on+"="+enabled, func(t *testing.T) {
+					repo := tempRepo(t, "app1")
+					os.Remove(filepath.Join(repo, config.FileName))
+					writeApp(t, filepath.Join(repo, "apps", "web"), `{"dependencies":{"next":"15"}}`)
+					body := map[string]string{"config.toml": "[studio]\nenabled = false\n", "config.jsonc": `{"studio": {"enabled": false},`}[file]
+					for _, name := range behind {
+						value := "false"
+						if name == on {
+							value = enabled
+						}
+						switch {
+						case value == "":
+						case file == "config.toml":
+							body += "[" + name + "]\nenabled = " + value + "\n"
+						default:
+							body += `"` + name + `": {"enabled": ` + value + `},`
+						}
+					}
+					if file == "config.jsonc" {
+						body += "}"
+					}
+					writeStackFile(t, filepath.Join(repo, "supabase"), file, body)
+					t.Chdir(repo)
+
+					exercise(t, "init")
+
+					cfg, err := config.Load(repo)
+					if err != nil {
+						t.Fatalf("what init wrote does not load: %v\n%s", err, generated(t, repo))
+					}
+					if cfg.Routes["api"] == nil {
+						t.Errorf("api lost its hostname, though %s is served on it", on)
+					}
+					if got := cfg.Env["NEXT_PUBLIC_SUPABASE_URL"]; got != "{api.url}" {
+						t.Errorf("NEXT_PUBLIC_SUPABASE_URL = %q", got)
+					}
+					if cfg.Ports["studio"] == nil {
+						t.Error("studio kept its hostname, so the rest of the config was not read")
+					}
+				})
+			}
+		}
 	}
 }
 
@@ -581,7 +638,19 @@ project_id = "whatever"
 [api]
 enabled = false
 
+[auth]
+enabled = false
+
+[realtime]
+enabled = false
+
+[edge_runtime]
+enabled = false
+
 [local_smtp]
+enabled = false
+
+[storage]
 enabled = false
 
 [storage.buckets.app]
